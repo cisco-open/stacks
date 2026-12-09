@@ -5,7 +5,6 @@ import hcl2
 
 from ..cmd import config
 from ..cmd import context
-from ..cmd import preinit
 from .. import helpers
 
 
@@ -33,8 +32,10 @@ def variable(ctx, name, *args, **kwargs):
 
 
 def terraform_init_headless(ctx, argv, *args, **kwargs):
+    from ..cmd.preinit import preinit
+
     remote_ctx = remote_context(ctx=ctx, *args, **kwargs)
-    preinit.preinit(ctx=remote_ctx)
+    preinit(ctx=remote_ctx)
     code = helpers.hcl2_read([remote_ctx.work_dir.joinpath("*.tf")])
     helpers.directory_remove(remote_ctx.work_dir)
     helpers.json_write({"terraform": [{"backend": code["terraform"][0]["backend"]}]}, remote_ctx.universe_file)
