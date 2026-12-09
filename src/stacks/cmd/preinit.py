@@ -4,25 +4,24 @@ from . import preflight
 
 
 def preinit(ctx):
-    variables_plain, variables_environments, source = preflight.check(ctx)
+    with preflight.check(ctx) as (variables_plain, variables_environments, source):
+        helpers.directory_remove(ctx.work_dir, keep=[".terraform", ".terraformrc", ".terraform.lock.hcl"])
 
-    helpers.directory_remove(ctx.work_dir, keep=[".terraform", ".terraformrc", ".terraform.lock.hcl"])
+        variables_predefined = {
+            "stacks_path": f"stacks/{ctx.stack}/layer/{ctx.layer}",
+            "stacks_root": "/".join([".."] * (len(ctx.work_dir.parts) - len(ctx.root_dir.parts))),
+            "stacks_stack": ctx.stack,
+            "stacks_layer": ctx.layer,
+            "stacks_environment": ctx.env,
+            "stacks_subenvironment": ctx.subenv or "",
+            "stacks_instance": ctx.instance or "",
+            "stacks_environments": variables_environments,
+        }
 
-    variables_predefined = {
-        "stacks_path": f"stacks/{ctx.stack}/layer/{ctx.layer}",
-        "stacks_root": "/".join([".."] * (len(ctx.work_dir.parts) - len(ctx.root_dir.parts))),
-        "stacks_stack": ctx.stack,
-        "stacks_layer": ctx.layer,
-        "stacks_environment": ctx.env,
-        "stacks_subenvironment": ctx.subenv or "",
-        "stacks_instance": ctx.instance or "",
-        "stacks_environments": variables_environments,
-    }
-
-    helpers.copy_files(ctx.stacks_dir, ctx.work_dir, include=["*.tf", "*.tfvars.jinja"], prefix="common_")
-    helpers.copy_files(ctx.stack_dir, ctx.work_dir, include=["*.tfvars.jinja"], prefix="stack_")
-    base.copy_base(ctx, source)
-    helpers.copy_files(ctx.path, ctx.work_dir, include=["*.tfvars.jinja"], prefix="layer_")
+        helpers.copy_files(ctx.stacks_dir, ctx.work_dir, include=["*.tf", "*.tfvars.jinja"], prefix="common_")
+        helpers.copy_files(ctx.stack_dir, ctx.work_dir, include=["*.tfvars.jinja"], prefix="stack_")
+        base.copy_base(ctx, source)
+        helpers.copy_files(ctx.path, ctx.work_dir, include=["*.tfvars.jinja"], prefix="layer_")
 
     helpers.jinja2_render(
         ctx=ctx,

@@ -1,31 +1,28 @@
 import glob
 import pathlib
-import re
+from contextlib import contextmanager
 
 import jinja2
 
 from .. import helpers
 from . import base
-
-
-# Inspect literal HCL attributes without interpreting Jinja or treating examples
-# in comments, strings, heredocs, or nested objects as engine configuration.
-_HCL_TOKENS = re.compile(
-    r'(?P<ignored>\#[^\n]*|//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"|'
-    r'<<-?(?P<label>[A-Za-z_][\w-]*)[ \t]*\n.*?^[ \t]*(?P=label)[ \t]*(?=\n|$))'
-    r'|(?P<name>[^\W\d][\w-]*)|(?P<punctuation>[{}=])',
-    re.MULTILINE | re.DOTALL,
-)
-_SOURCE_LOCATION = f"{base.STACKS_BASE_SOURCE_KEY} must not be defined here; use a plain .tfvars file in the stack or layer directory"
+from . import git_source
 
 
 def _error(ctx, path, message, line=None):
     label = path.relative_to(ctx.root_dir) if path.is_relative_to(ctx.root_dir) else path.name
-    return base.BaseSourceError(f"{message} ({label}{f':{line}' if line else ''})")
+    if line is not None:
+        label = f"{label}:{line}"
+    return base.BaseSourceError(f"{message}\n\nFile: {label}")
 
 
 def read_variables(ctx, rendered=False):
-    """Read the existing scope order, retaining file provenance for validation."""
+    """Merge and decrypt environment, subenvironment, shared, stack and layer variables.
+
+    Check each file for stacks_base_source before a later file can override it.
+    With rendered=True, also read the rendered common_, stack_ and layer_
+    variable templates from the output folder.
+    """
     patterns = [
         ctx.env_dir.joinpath("env.tfvars"),
         ctx.subenv_dir.joinpath("*.tfvars") if ctx.subenv_dir else None,
@@ -44,53 +41,44 @@ def read_variables(ctx, rendered=False):
                 if path.is_file():
                     file_variables = helpers.hcl2_read([path], should_decrypt=False)
                     if base.STACKS_BASE_SOURCE_KEY in file_variables and (path.parent not in (ctx.stack_dir, ctx.path) or path.suffix != ".tfvars"):
-                        raise _error(ctx, path, _SOURCE_LOCATION)
+                        raise _error(
+                            ctx,
+                            path,
+                            f"{base.STACKS_BASE_SOURCE_KEY} cannot be defined in this file.\n\n"
+                            "Move the setting to a plain .tfvars file directly in the stack or layer directory.",
+                        )
                     variables = helpers.merge(variables, file_variables)
     if rendered:
-        # Source selection is engine metadata, rather than a Terraform input.
+        # Exclude stacks_base_source from the variables passed to Terraform.
         variables.pop(base.STACKS_BASE_SOURCE_KEY, None)
     return helpers.decrypt(variables)
 
 
-def _source_assignment(text):
-    depth = 0
-    previous = None
-    for token in _HCL_TOKENS.finditer(text):
-        value = token.group()
-        if token.group("ignored") is not None:
-            if not value.startswith(("#", "//", "/*")):
-                previous = None
-        elif token.group("name") is not None:
-            previous = (value, token.start())
-        else:
-            if value == "=" and depth == 0 and previous and previous[0] == base.STACKS_BASE_SOURCE_KEY:
-                return text.count("\n", 0, previous[1]) + 1
-            depth = max(0, depth + (1 if value == "{" else -1 if value == "}" else 0))
-            previous = None
-    return None
-
-
 def _check_template(ctx, path, environment, variable_template=False):
+    """Check Jinja syntax and look for stacks_base_source in .tfvars.jinja files."""
     try:
         text = path.read_text()
+        # Ask Jinja2 to catch errors such as a missing {% endif %}.
         environment.parse(text)
-        if variable_template:
-            chunks = []
-            current_line = 1
-            for line, kind, value in environment.lex(text):
-                chunks.append("\n" * max(0, line - current_line))
-                chunks.append(value if kind == "data" else re.sub(r"[^\n]", " ", value))
-                current_line = line + value.count("\n")
-            line = _source_assignment("".join(chunks))
-            if line is not None:
-                raise _error(ctx, path, _SOURCE_LOCATION, line)
+        if variable_template and base.STACKS_BASE_SOURCE_KEY in text:
+            line = text.count("\n", 0, text.index(base.STACKS_BASE_SOURCE_KEY)) + 1
+            raise _error(
+                ctx,
+                path,
+                f"{base.STACKS_BASE_SOURCE_KEY} must not appear in a .tfvars.jinja file.\n\n"
+                "Remove this text from the template, including comments and examples.\n"
+                "Define the setting in a plain .tfvars file in the stack or layer directory.",
+                line,
+            )
     except jinja2.TemplateSyntaxError as error:
-        raise _error(ctx, path, "Invalid Jinja syntax", error.lineno) from None
+        raise _error(ctx, path, "Invalid Jinja syntax.\n\nCheck for missing or mismatched Jinja tags and braces.", error.lineno) from None
     except OSError:
-        raise _error(ctx, path, "Cannot read template") from None
+        raise _error(ctx, path, "Cannot read template.\n\nCheck that the file exists and that you have permission to read it.") from None
 
 
 def _check_destinations(ctx, source):
+    """Reject base files or directories that would share an output name.
+    """
     if not source.external:
         return
     destinations = set()
@@ -103,15 +91,17 @@ def _check_destinations(ctx, source):
     for item in source.path.iterdir():
         name = f"base_{item.name}" if item.is_file() and item.match("*.tf") else item.name
         if name in destinations:
-            raise base.BaseSourceError("External base content conflicts with consumer code or another base destination")
+            raise base.BaseSourceError(
+                "The external base conflicts with another file or directory in the generated output.\n\n"
+                "Rename the conflicting base entry so each input has a unique output name.\n"
+                "Root Terraform files receive the base_ prefix; support files and directories keep their names."
+            )
         destinations.add(name)
 
 
+@contextmanager
 def check(ctx):
-    """Validate inputs before output cleanup, copying, or template execution.
-
-    Only known engine controls have placement rules. This is not a schema for
-    consumer Terraform variables, whose existing scope/merge behavior is retained.
+    """Reject missing base directories, conflicting output filenames and invalid Jinja syntax.
     """
     environments = {}
     for directory in ctx.envs_dir.iterdir():
@@ -119,21 +109,29 @@ def check(ctx):
         if directory.is_dir() and path.is_file():
             environment_variables = helpers.hcl2_read([path], should_decrypt=False)
             if base.STACKS_BASE_SOURCE_KEY in environment_variables:
-                raise _error(ctx, path, f"{base.STACKS_BASE_SOURCE_KEY} must not be defined in an environment's env.tfvars; use a plain .tfvars file in the stack or layer directory")
+                raise _error(
+                    ctx,
+                    path,
+                    f"{base.STACKS_BASE_SOURCE_KEY} cannot be defined in an environment's env.tfvars.\n\n"
+                    "Move the setting to a plain .tfvars file directly in the stack or layer directory.",
+                )
             environments[directory.name] = helpers.decrypt(environment_variables, must_decrypt=False)
 
     variables = read_variables(ctx)
-    source = base.resolve_base(ctx, variables)
-    if not source.path.is_dir():
-        raise base.BaseSourceError("The conventional stack base directory does not exist")
-    _check_destinations(ctx, source)
+    with git_source.acquire_base(ctx, variables) as source:
+        if not source.path.is_dir():
+            raise base.BaseSourceError(
+                "The conventional stack base directory does not exist.\n\n"
+                f"Create the stack's base directory, or set {base.STACKS_BASE_SOURCE_KEY} in a plain stack or layer .tfvars file."
+            )
+        _check_destinations(ctx, source)
 
-    environment = jinja2.Environment()
-    for directory, root_terraform, prefixed_templates in [(ctx.stacks_dir, True, True), (ctx.stack_dir, False, True), (ctx.path, False, True), (source.path, True, False)]:
-        for path in directory.iterdir():
-            variable_template = path.match("*.tfvars.jinja") and (prefixed_templates or not path.name.startswith("."))
-            if path.is_file() and (variable_template or root_terraform and path.match("*.tf")):
-                _check_template(ctx, path, environment, variable_template=variable_template)
+        environment = jinja2.Environment()
+        for directory, root_terraform, prefixed_templates in [(ctx.stacks_dir, True, True), (ctx.stack_dir, False, True), (ctx.path, False, True), (source.path, True, False)]:
+            for path in directory.iterdir():
+                variable_template = path.match("*.tfvars.jinja") and (prefixed_templates or not path.name.startswith("."))
+                if path.is_file() and (variable_template or root_terraform and path.match("*.tf")):
+                    _check_template(ctx, path, environment, variable_template=variable_template)
 
-    variables.pop(base.STACKS_BASE_SOURCE_KEY, None)
-    return variables, environments, source
+        variables.pop(base.STACKS_BASE_SOURCE_KEY, None)
+        yield variables, environments, source

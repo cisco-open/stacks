@@ -71,32 +71,52 @@ class PreflightTests(ConsumerFixture):
             preinit(self.ctx)
         self.assertFalse(self.ctx.work_dir.exists())
 
-    def test_comments_strings_heredocs_and_nested_keys_are_not_selectors(self):
-        self.write(self.layer / "layer.tfvars.jinja", '''# stacks_base_source = "comment"
-// stacks_base_source = "comment"
-/*
-stacks_base_source = "comment"
-*/
-{# stacks_base_source = "Jinja comment" #}
-note = "stacks_base_source = an example"
-nested = { stacks_base_source = "consumer data" }
-document = <<-EXAMPLE
-stacks_base_source = "documentation"
-EXAMPLE
-''')
+    def test_template_mentions_in_comments_strings_heredocs_and_nested_keys_are_rejected(self):
         preinit(self.ctx)
-        self.assertEqual(self.variables()["nested"]["stacks_base_source"], "consumer data")
-        self.assertIn("documentation", self.variables()["document"])
+        expected = self.snapshot()
+        for text, line in [
+            ('# stacks_base_source = "comment"\n', 1),
+            ('// stacks_base_source = "comment"\n', 1),
+            ('/*\nstacks_base_source = "comment"\n*/\n', 2),
+            ('{# stacks_base_source = "Jinja comment" #}\n', 1),
+            ('note = "stacks_base_source = an example"\n', 1),
+            ('nested = { stacks_base_source = "consumer data" }\n', 1),
+            ('document = <<-EXAMPLE\nstacks_base_source = "documentation"\nEXAMPLE\n', 2),
+            ('other_stacks_base_source_value = "substring"\n', 1),
+        ]:
+            with self.subTest(text=text):
+                self.write(self.layer / "layer.tfvars.jinja", text)
+                with self.assertRaises(BaseSourceError) as failure:
+                    preinit(self.ctx)
+                self.assertIn(f"layer.tfvars.jinja:{line}", str(failure.exception))
+                self.assertIn("including comments and examples", str(failure.exception))
+                self.assertEqual(self.snapshot(), expected)
+        self.command.assert_not_called()
 
-    def test_commented_selector_with_inline_jinja_is_not_a_declaration(self):
+    def test_comment_mentions_are_rejected_before_inline_jinja_runs(self):
         self.write(self.layer / "layer.tfvars.jinja", '/* {{ var.message }}\nstacks_base_source = "comment"\n*/\nmessage = "valid"\n')
-        preinit(self.ctx)
-        self.assertEqual(self.variables()["message"], "valid")
+        with self.assertRaisesRegex(BaseSourceError, "layer.tfvars.jinja:2"):
+            preinit(self.ctx)
+        self.assertFalse(self.ctx.work_dir.exists())
+        self.command.assert_not_called()
 
-    def test_source_assignment_with_intervening_comments_is_rejected(self):
+    def test_setting_name_with_intervening_comments_is_rejected(self):
         self.write(self.layer / "layer.tfvars.jinja", 'stacks_base_source /* comment */ = "unused"\n')
         with self.assertRaisesRegex(BaseSourceError, "layer.tfvars.jinja:1"):
             preinit(self.ctx)
+
+    def test_plain_variables_can_still_contain_nested_keys_and_example_text(self):
+        self.write(self.layer / "layer.tfvars", 'nested = { stacks_base_source = "consumer data" }\nnote = "stacks_base_source is an example"\n')
+        preinit(self.ctx)
+        self.assertEqual(self.variables()["nested"]["stacks_base_source"], "consumer data")
+        self.assertEqual(self.variables()["note"], "stacks_base_source is an example")
+
+    def test_root_terraform_template_can_mention_the_setting(self):
+        self.write(self.base / "main.tf", 'locals { note = "stacks_base_source"\n consumer = "{{ var.stacks_stack }}" }\n')
+        preinit(self.ctx)
+        code = (self.ctx.work_dir / "base_main.tf").read_text()
+        self.assertIn('note = "stacks_base_source"', code)
+        self.assertIn('consumer = "network"', code)
 
     def test_jinja_syntax_errors_are_detected_before_output_cleanup(self):
         preinit(self.ctx)
@@ -117,13 +137,15 @@ EXAMPLE
 
     def test_syntax_checks_do_not_execute_lookup_helpers(self):
         self.write(self.layer / "layer.tfvars.jinja", 'example = "{{ output(\'example\', stack=\'other\') }}"\n')
-        preflight.check(self.ctx)
+        with preflight.check(self.ctx):
+            pass
         self.command.assert_not_called()
         self.assertFalse(self.ctx.work_dir.exists())
 
     def test_dynamically_generated_selector_is_checked_when_rendered_config_is_read(self):
         self.write(self.layer / "layer.tfvars.jinja", '{{ "stacks_base_" ~ "source" }} = "unused"\n')
-        preflight.check(self.ctx)
+        with preflight.check(self.ctx):
+            pass
         self.assertFalse(self.ctx.work_dir.exists())
         with self.assertRaises(BaseSourceError) as failure:
             preinit(self.ctx)
